@@ -114,6 +114,17 @@ def run_onnxruntime(
     import onnxruntime  # noqa: PLC0415
 
     results = []
+    if use_gpu and provider == "migraphx":
+        from migraphx_ep import register_migraphx_ep  # noqa: PLC0415
+
+        # A MIGraphX plugin EP is only listed by get_available_providers() once
+        # its library has been registered, so do that before the check below.
+        try:
+            register_migraphx_ep()
+        except RuntimeError:
+            logger.exception("MIGraphX execution provider is not available")
+            return results
+
     if (
         use_gpu
         and ("CUDAExecutionProvider" not in onnxruntime.get_available_providers())
@@ -206,7 +217,17 @@ def run_onnxruntime(
             if not is_valid_onnx_model:
                 continue
 
-            provider_options = {"MIGraphXExecutionProvider": {"migraphx_max_dynamic_batch": str(max(batch_sizes))}} if provider == "migraphx" else None
+            provider_options = None
+            if provider == "migraphx":
+                from migraphx_ep import is_migraphx_plugin_ep  # noqa: PLC0415
+
+                # Built-in EP only. The plugin EP rejects "migraphx_max_dynamic_batch", and with its own
+                # "max_dynamic_batch" it keeps running the first sequence length it compiled for
+                # later, different sequence lengths. Without the option it compiles per input shape.
+                if not is_migraphx_plugin_ep():
+                    provider_options = {
+                        "MIGraphXExecutionProvider": {"migraphx_max_dynamic_batch": str(max(batch_sizes))}
+                    }
 
             ort_session = create_onnxruntime_session(
                 onnx_model_file,
