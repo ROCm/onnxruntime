@@ -115,11 +115,16 @@ def create_onnxruntime_session(
         elif provider == "rocm":
             providers = ["ROCMExecutionProvider", "CPUExecutionProvider"]
         elif provider == "migraphx":
-            providers = [
-                "MIGraphXExecutionProvider",
-                "ROCMExecutionProvider",
-                "CPUExecutionProvider",
-            ]
+            from migraphx_ep import MIGRAPHX_EP, ensure_migraphx_ep  # noqa: PLC0415
+
+            # Registers the plugin EP if needed and, on plugin builds, attaches its OrtEpDevice to
+            # sess_options (returns None). Raises if unavailable so we never silently fall back to CPU.
+            migx_providers = ensure_migraphx_ep(sess_options, (provider_options or {}).get(MIGRAPHX_EP))
+            providers = (
+                [*migx_providers, "ROCMExecutionProvider", "CPUExecutionProvider"]
+                if migx_providers is not None
+                else None
+            )
         elif provider == "cuda" or provider is None:
             providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
         elif provider == "tensorrt":
@@ -133,7 +138,7 @@ def create_onnxruntime_session(
     else:
         providers = ["CPUExecutionProvider"]
 
-    if provider_options:
+    if provider_options and providers is not None:
         providers = [(name, provider_options[name]) if name in provider_options else name for name in providers]
 
     if enable_mlas_gemm_fastmath_arm64_bfloat16:
@@ -141,7 +146,11 @@ def create_onnxruntime_session(
 
     session = None
     try:
-        session = onnxruntime.InferenceSession(onnx_model_path, sess_options, providers=providers)
+        # Fail loudly rather than silently benchmarking MIGraphX on the CPU fallback.
+        enable_fallback = 0 if provider == "migraphx" else 1
+        session = onnxruntime.InferenceSession(
+            onnx_model_path, sess_options, providers=providers, enable_fallback=enable_fallback
+        )
     except Exception:
         logger.exception(f"Failed to create session for {onnx_model_path} with providers={providers}")
 
@@ -343,31 +352,41 @@ def inference_ort_with_io_binding(
 
     # Bind inputs and outputs to onnxruntime session
     io_binding = ort_session.io_binding()
-    # Bind inputs to device
-    for name in ort_inputs:
-        np_input = torch.from_numpy(ort_inputs[name]).to(device)
-        input_type = IO_BINDING_DATA_TYPE_MAP.get(str(ort_inputs[name].dtype), data_type)
-        io_binding.bind_input(
-            name,
-            np_input.device.type,
-            0,
-            input_type,
-            np_input.shape,
-            np_input.data_ptr(),
-        )
-    # Bind outputs buffers with the sizes needed if not allocated already
-    if len(output_buffers) == 0:
-        allocateOutputBuffers(output_buffers, output_buffer_max_sizes, device)
+    if "MIGraphXExecutionProvider" in ort_session.get_providers():
+        from migraphx_ep import MIGRAPHX_VENDOR_ID, bind_migraphx_output  # noqa: PLC0415
 
-    for i, ort_output_name in enumerate(ort_output_names):
-        io_binding.bind_output(
-            ort_output_name,
-            output_buffers[i].device.type,
-            0,
-            numpy.float32,
-            ort_outputs[i].shape,
-            output_buffers[i].data_ptr(),
-        )
+        # Vendor-less device pointers can't be copied to the MIGraphX plugin EP's device, so bind AMD OrtValues.
+        for name, value in ort_inputs.items():
+            ort_value = onnxruntime.OrtValue.ortvalue_from_numpy(value, "cuda", 0, MIGRAPHX_VENDOR_ID)
+            io_binding.bind_ortvalue_input(name, ort_value)
+        for i, ort_output_name in enumerate(ort_output_names):
+            bind_migraphx_output(io_binding, ort_output_name, ort_outputs[i].shape, numpy.float32)
+    else:
+        # Bind inputs to device
+        for name in ort_inputs:
+            np_input = torch.from_numpy(ort_inputs[name]).to(device)
+            input_type = IO_BINDING_DATA_TYPE_MAP.get(str(ort_inputs[name].dtype), data_type)
+            io_binding.bind_input(
+                name,
+                np_input.device.type,
+                0,
+                input_type,
+                np_input.shape,
+                np_input.data_ptr(),
+            )
+        # Bind outputs buffers with the sizes needed if not allocated already
+        if len(output_buffers) == 0:
+            allocateOutputBuffers(output_buffers, output_buffer_max_sizes, device)
+
+        for i, ort_output_name in enumerate(ort_output_names):
+            io_binding.bind_output(
+                ort_output_name,
+                output_buffers[i].device.type,
+                0,
+                numpy.float32,
+                ort_outputs[i].shape,
+                output_buffers[i].data_ptr(),
+            )
 
     timeit.repeat(
         lambda: ort_session.run_with_iobinding(io_binding),
