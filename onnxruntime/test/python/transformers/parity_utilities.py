@@ -183,8 +183,12 @@ def create_ort_session(onnx_model_path, use_gpu=True, optimized=True, verbose=Fa
                 from migraphx_ep import ensure_migraphx_ep  # noqa: PLC0415
 
                 # Register the MIGraphX plugin EP library when it is not a built-in
-                # EP (raises if it cannot be made available).
-                execution_providers.extend(ensure_migraphx_ep())
+                # EP (raises if it cannot be made available). On plugin builds the
+                # OrtEpDevice is attached to sess_options and None is returned.
+                migx_providers = ensure_migraphx_ep(sess_options)
+                if migx_providers is None:
+                    return InferenceSession(onnx_model_path, sess_options, providers=None)
+                execution_providers.extend(migx_providers)
 
             execution_providers.append("ROCMExecutionProvider")
 
